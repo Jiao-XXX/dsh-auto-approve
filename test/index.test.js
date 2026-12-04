@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -8,6 +9,7 @@ import {
   apply,
   compileDangerPatterns,
   compileTrustedWriteRoots,
+  createApprovalHandler,
   findDangerMatch,
   findOutsideWorkspaceWrite,
   parseClassifierVerdict,
@@ -532,11 +534,11 @@ test('compileTrustedWriteRoots validates entries and resolves the harness home',
   const home = path.join(os.homedir(), 'dsh-home-test')
   assert.deepEqual(
     compileTrustedWriteRoots({ trustedWriteRoots: ['/opt/a', 'D:\\work\\b'] }, { DSH_HOME: home }),
-    [path.resolve('/opt/a'), path.resolve('D:\\work\\b'), path.resolve(home)],
+    ['/opt/a', 'D:\\work\\b', path.resolve(home)],
   )
   assert.deepEqual(
     compileTrustedWriteRoots({ trustedWriteRoots: ['/opt/a'], trustDshHome: false }, { DSH_HOME: home }),
-    [path.resolve('/opt/a')],
+    ['/opt/a'],
   )
   assert.deepEqual(compileTrustedWriteRoots({}, { DSH_HOME: '  ' }), [path.resolve(path.join(os.homedir(), '.dsh'))])
   assert.deepEqual(compileTrustedWriteRoots({}, { DSH_HOME: '~/env-dsh' }), [path.join(os.homedir(), 'env-dsh')])
@@ -632,6 +634,168 @@ test('malformed edit and write arguments fail closed', async () => {
     assert.deepEqual(await app.run(request), { result: MANUAL, nextCalls: 1 })
     assert.equal(app.llmCalls, 0)
   }
+})
+
+test('bare workspace filenames and quoted non-redirections avoid false positives', async () => {
+  for (const command of [
+    'mkdir build',
+    'touch foo.txt',
+    'chmod +x deploy.sh',
+    'chmod -x deploy.sh',
+    'tee out.log',
+    "sed -i '' 's/a/b/' foo.txt",
+    "sed -i 's/a/b/' foo.txt",
+    "sed -i .bak '/^foo/d' foo.txt",
+    "perl -pi -e 's/a/b/' foo.txt",
+    'npm install "foo@>=1.0.0"',
+    'git commit -m "fix: a > b and python -c handling"',
+    'jq \'.[] | select(.path > "/a")\' data.json',
+    'npm test 2>&1',
+    'echo "$HOME" > /dev/null',
+    'echo "$FOO" > ./out.txt',
+    'echo hi > $TMPDIR/out.log',
+    'echo hi > "${TMPDIR}/out.log"',
+    'echo hi > %TEMP%\\out.log',
+    'echo hi > ..env',
+    'cd src && touch out.txt',
+    'cd /etc && npm test',
+  ]) {
+    const app = harness({ config: { sessionMemory: false } })
+    assert.deepEqual(await app.run(requestOf({ command })), { result: 'allowed-once', nextCalls: 0 }, command)
+    assert.equal(app.llmCalls, 1, command)
+  }
+})
+
+test('dynamic temp escapes, cd escapes, bare tilde, and command substitutions fail closed', async () => {
+  for (const command of [
+    'echo hi > $TMPDIR/$SUB',
+    'echo hi > "$TMPDIR/../etc/x"',
+    'echo hi > /tmp/$VAR',
+    'echo hi > $(mktemp)',
+    'cd /etc && echo x > passwd',
+    'cd "$OTHER_DIR" && touch out.txt',
+    'cd - && touch out.txt',
+    'cp ./a.txt ~',
+    '> /etc/out',
+    'chmod +x /etc/foo',
+    'perl -pi -e \'s/a/b/\' ../outside.txt',
+    'sed -i \'s/a/b/\'',
+  ]) {
+    const app = harness({ config: { sessionMemory: false } })
+    assert.deepEqual(await app.run(requestOf({ command })), { result: MANUAL, nextCalls: 1 }, command)
+    assert.equal(app.llmCalls, 0, command)
+  }
+})
+
+test('dot-dot prefixed filenames inside roots stay allowed and foreign roots never match', () => {
+  assert.equal(findOutsideWorkspaceWrite('echo x > /workspace/project/..env', '/workspace/project'), undefined)
+  assert.equal(findOutsideWorkspaceWrite('echo x > /opt/extra/..foo', '/workspace/project', ['/opt/extra']), undefined)
+  assert.equal(findOutsideWorkspaceWrite('echo x > D:\\work\\b\\out.txt', '/workspace/project', ['D:\\work\\b']), undefined)
+  assert.equal(findOutsideWorkspaceWrite('echo x > /etc/passwd', '/workspace/project', ['D:\\work\\b']), '/etc/passwd')
+})
+
+test('apply_patch enforces workspace and trusted write boundaries and fails closed when malformed', async () => {
+  const insidePatch = [
+    '*** Begin Patch',
+    '*** Add File: src/new.js',
+    '+export const ok = true',
+    '*** Update File: src/old.js',
+    '*** Move to: src/renamed.js',
+    '@@',
+    '-a',
+    '+b',
+    '*** End Patch',
+  ].join('\n')
+  const insideApp = harness({ config: { sessionMemory: false } })
+  assert.deepEqual(
+    await insideApp.run(requestOf({
+      toolName: 'apply_patch',
+      toolArguments: JSON.stringify({ input: insidePatch }),
+    })),
+    { result: 'allowed-once', nextCalls: 0 },
+  )
+  assert.equal(insideApp.llmCalls, 1)
+
+  const trustedRoot = path.join(os.homedir(), 'dsh-auto-approve-patch-root')
+  const trustedPatch = [
+    '*** Begin Patch',
+    `*** Update File: ${path.join(trustedRoot, 'config.yml')}`,
+    '@@',
+    '-old',
+    '+new',
+    '*** End Patch',
+  ].join('\n')
+  const trustedApp = harness({ config: { trustedWriteRoots: [trustedRoot], trustDshHome: false, sessionMemory: false } })
+  assert.deepEqual(
+    await trustedApp.run(requestOf({
+      toolName: 'apply_patch',
+      toolArguments: JSON.stringify({ input: trustedPatch }),
+    })),
+    { result: 'allowed-once', nextCalls: 0 },
+  )
+  assert.equal(trustedApp.llmCalls, 1)
+
+  const outsidePatches = [
+    ['*** Begin Patch', '*** Add File: ../outside.js', '+x', '*** End Patch'].join('\n'),
+    ['*** Begin Patch', '*** Update File: src/a.js', '*** Move to: /etc/moved.js', '@@', '-a', '+b', '*** End Patch'].join('\n'),
+    ['*** Begin Patch', '*** Delete File: ~/outside.txt', '*** End Patch'].join('\n'),
+    '*** Begin Patch\n*** End Patch',
+    'not a patch',
+  ]
+  for (const patchText of outsidePatches) {
+    const app = harness({ config: { sessionMemory: false } })
+    assert.deepEqual(
+      await app.run(requestOf({
+        toolName: 'apply_patch',
+        toolArguments: JSON.stringify({ input: patchText }),
+      })),
+      { result: MANUAL, nextCalls: 1 },
+      patchText,
+    )
+    assert.equal(app.llmCalls, 0, patchText)
+  }
+
+  const badJsonApp = harness({ config: { sessionMemory: false } })
+  assert.deepEqual(
+    await badJsonApp.run(requestOf({ toolName: 'apply_patch', toolArguments: '{' })),
+    { result: MANUAL, nextCalls: 1 },
+  )
+  assert.equal(badJsonApp.llmCalls, 0)
+})
+
+test('session memory never replays a write-scope violation', async () => {
+  const app = harness({ stream: () => textResponse('{"verdict":"ask"}') })
+  const outside = requestOf({ command: 'echo x > /etc/out' })
+  assert.deepEqual(await app.run(outside, () => 'allowed-once'), { result: 'allowed-once', nextCalls: 1 })
+  assert.deepEqual(await app.run(outside, () => MANUAL), { result: MANUAL, nextCalls: 1 })
+  assert.equal(app.llmCalls, 0)
+})
+
+test('createApprovalHandler preserves its four-argument lifecycle signature', async () => {
+  let llmCalls = 0
+  const ctx = {
+    get(service) {
+      if (service === 'permissionPresets') return { current: () => 'sandboxed-auto' }
+      if (service === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }) }
+      if (service === 'llm') {
+        return {
+          stream() {
+            llmCalls += 1
+            return textResponse('{"verdict":"approve"}')
+          },
+        }
+      }
+      return undefined
+    },
+    logger: { info() {} },
+  }
+  const recorded = []
+  const handler = createApprovalHandler(ctx, Config({}), compileDangerPatterns(Config({})), {
+    recordDecision: row => { recorded.push(row) },
+  })
+  assert.equal(await handler(requestOf(), () => MANUAL), 'allowed-once')
+  assert.equal(llmCalls, 1)
+  assert.equal(recorded.length, 1)
 })
 
 test('latestUserMessage selects the newest genuine user text and ignores later runtime context', async () => {
@@ -1561,4 +1725,43 @@ test('stands down when the official Auto review preset is selected', async () =>
 
 test('the default preset id avoids the name reserved upstream', () => {
   assert.equal(Config({}).presetName, 'sandboxed-auto')
+})
+
+test('cordis.patch.yml defaults stay in sync with Config schema and package declares engines.dsh', () => {
+  const root = new URL('..', import.meta.url)
+  const patchText = fs.readFileSync(new URL('cordis.patch.yml', root), 'utf8')
+  const pkg = JSON.parse(fs.readFileSync(new URL('package.json', root), 'utf8'))
+  const defaults = Config({})
+
+  assert.equal(typeof pkg.engines?.dsh, 'string')
+  assert.ok(pkg.engines.dsh.length > 0)
+
+  const promptMatch = /classifierPrompt: \|-\n((?:          [^\n]*\n)+)/.exec(patchText)
+  assert.ok(promptMatch, 'cordis.patch.yml must declare classifierPrompt')
+  const patchPrompt = promptMatch[1]
+    .split('\n')
+    .slice(0, -1)
+    .map(line => line.replace(/^          /, ''))
+    .join('\n')
+  assert.equal(patchPrompt, defaults.classifierPrompt)
+
+  const scalarChecks = [
+    ['presetName', defaults.presetName],
+    ['provider', String(defaults.provider ?? null)],
+    ['model', String(defaults.model ?? null)],
+    ['timeoutMs', String(defaults.timeoutMs)],
+    ['extraDangerPatterns', JSON.stringify(defaults.extraDangerPatterns)],
+    ['dangerPatterns', String(defaults.dangerPatterns ?? null)],
+    ['trustedWriteRoots', JSON.stringify(defaults.trustedWriteRoots)],
+    ['trustDshHome', String(defaults.trustDshHome)],
+    ['sessionMemory', String(defaults.sessionMemory)],
+    ['sessionMemoryTtlMs', String(defaults.sessionMemoryTtlMs)],
+  ]
+  for (const [key, value] of scalarChecks) {
+    assert.match(
+      patchText,
+      new RegExp(`^        ${key}: ${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'),
+      `cordis.patch.yml must match Config default for ${key}`,
+    )
+  }
 })

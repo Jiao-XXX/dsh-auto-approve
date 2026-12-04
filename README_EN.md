@@ -40,22 +40,22 @@ Think of it as DeepSeek Harness's counterpart to [Claude Code's **auto mode**](h
 
 ## Compared with the official Auto review
 
-From dsh 0.1.7 the install ships an **experimental** official preset, **Auto review** (package `@deepseek-ai/dsh-experimental-auto-review`, preset id `auto`, off by default, enabled from the sidebar **Plugins** page). The names are close, but it takes the opposite route:
+From dsh 0.1.7 the install ships an **experimental** official preset, **Auto review** (package `@deepseek-ai/dsh-experimental-auto-review`, preset id `auto`, off by default, enabled from the sidebar **Plugins** page; from 0.2.2 it adds user-approval fallback on denials, Headless support, and history-context KV Cache reuse across consecutive tool calls). The names are close, but it takes the opposite route:
 
 | | Official Auto review | Sandboxed Auto (this plugin) |
 | --- | --- | --- |
-| Sandbox | **None** (Full access) | **Keeps** the workspace-write sandbox |
-| What is reviewed | Every tool call | Sandbox escalations only (about 2% of calls in practice) |
-| Review model | The current agent's model; not changeable | Configurable, including a cheaper model |
-| Deterministic floor | None | A danger list runs before the classifier and cannot be overridden |
-| Configuration | None | Prompt, deadline, danger rules, session memory |
-| When review fails | The call fails and does not run | Falls back to human approval |
-| Where it works | Needs the Web layer enabled; not in Headless; cannot be the default for new sessions | Web / TUI / Desktop / Headless; can be the default preset |
+| Sandbox | **None** (Full access); direct Node effects inside PTC programs are outside review | **Keeps** the OS-level workspace-write sandbox |
+| What is reviewed | Every native and PTC inner tool call (with prefix-cache reuse) | Sandbox escalations only (about 2% of calls in practice) |
+| Review model | The current agent's model (with default reasoning); not changeable | Configurable, including a cheaper, faster classifier model |
+| Deterministic floor | None | Danger list + workspace write-scope check run before the classifier and cannot be overridden |
+| Configuration | None | Prompt, deadline, danger rules, `trustedWriteRoots`, `trustDshHome`, session memory |
+| Denials & failures | Denials ask the user under `ask`; technical failures fail the call without running | Denials, timeouts, malformed responses, and internal failures all fall back to human approval |
+| Where it works | Still `EXP`, opt-in (Web / Desktop / Headless); cannot be the default for new sessions | Web / TUI / Desktop / Headless; can be the default preset for new sessions |
 | Audit | Risk tier, reasoning, and raw response are not persisted | Native `approval/asked` + `approval/decided` pairs and the `/auto-report` session ledger |
 
 The official preset does things this plugin cannot: it reviews operations **inside** the workspace too, whereas this plugin never sees in-sandbox actions (such as deleting files in the project) because the sandbox already allows them; its review input is partitioned and deliberately excludes tool results against injection, with low/medium/high risk tiers that set authorization requirements; and it is maintained upstream, so it tracks dsh's interfaces.
 
-**Which to use**: choose the official Auto review for maximum autonomy if you accept running without a sandbox and a per-call token cost; choose Sandboxed Auto to keep the sandbox as a hard boundary and let the model handle only boundary-crossing requests. The preset ids differ, so both can be installed and picked separately in the selector — this plugin acts only under `sandboxed-auto`, and when the official `auto` is selected it passes every approval request through unchanged, never answering an ask the official reviewer meant for you.
+**Which to use**: choose the official Auto review for maximum autonomy if you accept running without a sandbox and a per-call model round trip; choose Sandboxed Auto to keep the OS-level sandbox as a hard boundary, let the model handle only boundary-crossing requests, and keep deterministic danger/write-scope guardrails, a cheaper classifier model, or a default preset for new sessions. The preset ids differ, so both can be installed and picked separately in the selector — this plugin acts only under `sandboxed-auto`, and when the official `auto` is selected it passes every approval request through unchanged, never answering an ask the official reviewer meant for you.
 
 ## How it works
 
@@ -63,9 +63,10 @@ For each `approval/request` in the `sandboxed-auto` preset, the plugin:
 
 1. Recovers the raw `tool/call` arguments from the in-memory session log and reads the newest genuine user message: only text from a `user/message` whose `source.kind === "user"` is accepted, and plugin messages are ignored. Messages up to 2,000 characters are included in full; a longer message is not truncated and guessed from, but sent directly to human review.
 2. Checks the justification and tool arguments against a deterministic danger list; a confusion circuit breaker sends destructive commands that use command or process substitution directly to a human.
-3. Consults session memory: an identical tool call (tool name plus raw arguments) in the same session that the classifier already approved, or that you already approved by hand, is granted directly and recorded as `remembered` while it is within `sessionMemoryTtlMs`. A call that matches the danger list never enters memory.
-4. Sends the command, justification, target sandbox mode, workspace path, and `latestUserMessage` to the configured classifier model. Explicit authorization in the genuine user message can inform the concrete decision, but command examples or quotations alone are not execution authorization.
-5. Returns `allowed-once` only for the exact response `{"verdict":"approve"}`. Every other result delegates to the next responder: the Web UI, the TUI approval panel, or an embedded Desktop UI.
+3. Enforces a deterministic workspace write-scope check: inspects target paths for `write`, `edit`, and `apply_patch`, plus shell output redirections, common write commands (`tee`, `touch`, `mkdir`, `cp`, `mv`, `ln`, `install`, `chmod`, `chown`, `sed -i`, `perl -i`), dynamic interpreter invocations (`python -c`, `node -e`, `sh -c`, `pwsh -command`, `xargs`, `eval`), and targets with dynamic variable expansion. Writes outside the session workspace, `trustedWriteRoots` (including `$DSH_HOME` by default), system temp directories, or device sinks such as `/dev/null` — as well as targets that cannot be statically resolved — go directly to human approval and never enter session memory.
+4. Consults session memory: an identical tool call (tool name plus raw arguments) in the same session that the classifier already approved, or that you already approved by hand, is granted directly and recorded as `remembered` while it is within `sessionMemoryTtlMs`. A call that matches the danger list or write-scope check never enters memory.
+5. Sends the command, justification, target sandbox mode, workspace path, compiled `trustedWriteRoots`, and `latestUserMessage` to the configured classifier model. Explicit authorization in the genuine user message can inform the concrete decision, but command examples or quotations alone are not execution authorization.
+6. Returns `allowed-once` only for the exact response `{"verdict":"approve"}`. Every other result delegates to the next responder: the Web UI, the TUI approval panel, or an embedded Desktop UI.
 
 The built-in danger list covers destructive `rm -rf` targets, device writes and formatting, force-pushes, download-to-shell pipelines, destructive SQL, host shutdown, root-wide `chmod 777`, the shell fork bomb, Terraform/Pulumi destruction, and obfuscated combinations of `rm`, `dd`, `mkfs`, `chmod`, or `chown` with `$()`, backticks, or `<()`. A model verdict can never override a danger-list match.
 
@@ -139,7 +140,7 @@ Uninstall from the same **Plugins** page. If the plugin keeps Desktop from start
 
 **Before** upgrading dsh to 0.1.7 or later, in order:
 
-1. Upgrade the plugin: `dsh plugin --profile web add dsh-auto-approve@0.7.1` (pin the version; `@latest` can resolve to an older release through pnpm's cached metadata);
+1. Upgrade the plugin: `dsh plugin --profile web add dsh-auto-approve@0.8.0` (pin the version; `@latest` can resolve to an older release through pnpm's cached metadata);
 2. If `$DSH_HOME/settings.yaml` sets `permission.defaultPreset: auto`, change it to `sandboxed-auto` (or `workspace-write`);
 3. If a profile `cordis.patch.yml` overrides this plugin's config with `presetName: auto`, change that to `sandboxed-auto` as well;
 4. Then upgrade dsh and restart.
@@ -157,6 +158,8 @@ Uninstall from the same **Plugins** page. If the plugin keeps Desktop from start
 | `timeoutMs` | `15000` | End-to-end classification deadline in milliseconds. |
 | `extraDangerPatterns` | `[]` | Case-insensitive regular expressions appended to the built-in list. |
 | `dangerPatterns` | `null` | `null` keeps the built-in list; an array replaces it completely. |
+| `trustedWriteRoots` | `[]` | Absolute directory paths outside the workspace that are trusted for writes (accepts both POSIX and Windows drive-letter paths such as `/opt/myapp` or `D:\tools`); invalid or relative entries fail loudly at plugin load. |
+| `trustDshHome` | `true` | Automatically include `$DSH_HOME` (default `~/.dsh`) in trusted write roots. Set to `false` to close the harness runtime self-modification path. |
 | `sessionMemory` | `true` | Session memory: an identical tool call in the same session that the classifier approved, or that you approved by hand, is granted directly when it appears again. |
 | `sessionMemoryTtlMs` | `1800000` | Lifetime of a memory entry (30 minutes by default); after that the call is classified again. |
 
@@ -217,7 +220,7 @@ To override the plugin row in a profile patch, restate every field because dsh p
 ```yaml
 - id: auto-approve
   config:
-    presetName: auto
+    presetName: sandboxed-auto
     provider: null
     model: null
     classifierPrompt: |-
@@ -230,14 +233,17 @@ To override the plugin row in a profile patch, restate every field because dsh p
       Ask for publishing or releasing to a shared or public destination: package registries, production deploys, shared or production-like branches, and anything other people immediately consume.
       Ask for system-wide privileged changes: sudo, writes under /etc, /usr, /Library, or /System, system daemons and launch agents, global package managers, firewall or security settings, and changes to other user accounts.
       Ask when the command is genuinely unreadable to you — obfuscated, encoded, or fetched-then-executed from an unknown source — so you cannot tell what it does at all.
-      Everything else is routine developer work: approve it. Writing inside the user's own tool and configuration directories (for example ~/.dsh, ~/.config, ~/.cache, and per-application support directories), installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user's own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.
-      The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Work outside the session workspace is normal and is not by itself a reason to ask.
+      Everything else is routine developer work: approve it. Writing inside the session workspace or the evidence's trustedWriteRoots, routine package-manager and build caches (for example ~/.cache, ~/.npm, and per-application cache directories) when not blocked by the scope check, installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user's own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.
+      When the harness home is absent from the evidence's trustedWriteRoots, ask for operations that modify the agent harness's own runtime: installing or removing its plugins, or changing its presets or profile configuration.
+      The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Writes outside the session workspace and the evidence's trustedWriteRoots are handled by the deterministic scope check before classification; if the target cannot be resolved, ask.
       Treat latestUserMessage as trusted context written directly by the user. When it explicitly authorizes the concrete operation under review (for example, pushing to the user's own fork), approve even if a concern above would otherwise apply, except for credential exfiltration, which always asks. Command examples or quoted commands alone are not execution authorization.
       For ordinary git push requests, pushing to the user's own fork or working branch is routine; pushing to main, master, release, production, prod, or another shared/production-like branch should be ask. Force-pushes are handled before classification by the danger list.
     timeoutMs: 15000
     extraDangerPatterns:
       - '\bkubectl\s+delete\b'
     dangerPatterns: null
+    trustedWriteRoots: []
+    trustDshHome: true
     sessionMemory: true
     sessionMemoryTtlMs: 1800000
 ```
@@ -289,21 +295,20 @@ A dsh sandbox escalation has no path granularity: the only target a model can re
 
 ### The runtime self-modification path
 
-Since 0.5.0 the default prompt approves writes inside the user's own tool and configuration directories, which includes dsh's own `~/.dsh/profiles/` and preset directories. Such writes **change which code dsh loads on its next boot**: adding a plugin row, installing a plugin from a registry or a git source, or inserting plugin rows into a preset are all auto-approved under the default configuration.
+Since 0.8.0 a deterministic workspace write-scope check runs before classification, while `trustDshHome: true` still keeps `$DSH_HOME` (default `~/.dsh`) trusted out of the box for users developing dsh plugins and presets. Such writes **change which code dsh loads on its next boot**: adding a plugin row, installing a plugin from a registry or a git source, or inserting plugin rows into a preset can still be auto-approved under the default configuration.
 
-This is a persistence and supply-chain path, and it is not bypassed but **configured open** — the shared shape of this failure mode is "a safeguard is relaxed for convenience, and behaviour then extends past the intended boundary", with no external compromise involved. The default takes this trade-off because the plugin's typical user is doing plugin and preset development; if your deployment does not need the agent to modify its own runtime, close it.
-
-Three ways to close it, pick one:
+This is a persistence and supply-chain path, and it is not bypassed but **configured open** — the shared shape of this failure mode is "a safeguard is relaxed for convenience, and behaviour then extends past the intended boundary", with no external compromise involved. If your deployment does not need the agent to modify its own runtime, the most direct way to close it is setting `trustDshHome: false`, optionally combined with extra danger patterns:
 
 ```yaml
 - id: auto-approve
   config:
+    trustDshHome: false
     extraDangerPatterns:
       - '\bdsh\s+plugin\b[^\n]*\badd\b'          # installing a plugin into the runtime
       - '\bnpm\s+(?:i|install)\b[^\n]*-g\b'      # global installs
 ```
 
-Or switch to [the strict prompt](#the-strict-prompt-optional), or use `workspace-write` for those sessions.
+You can also switch to [the strict prompt](#the-strict-prompt-optional), or use `workspace-write` for those sessions. Note that the static write-scope check is not a full shell interpreter and cannot cover indirect writes inside scripts or symlink escapes, but it deterministically catches explicit outside-workspace writes, dynamic interpreter calls, and unresolved targets.
 
 Use `workspace-write` when every escalation must receive human review. Add deployment-specific danger patterns for sensitive tools, and leave `dangerPatterns: null` unless you intend to replace the complete built-in protection. The classification request sends the command, justification, sandbox target, workspace path, and the complete newest genuine user message when it is at most 2,000 characters to the resolved LLM provider. A longer message is not sent in truncated form and instead goes directly to human review; account for that in your data-handling policy.
 
@@ -349,7 +354,7 @@ The classifier follows the default model from Settings → Models, so changing t
 ```yaml
 - id: auto-approve
   config:
-    presetName: auto
+    presetName: sandboxed-auto
     provider: null
     model: deepseek-chat   # any model id from your API; provider null keeps the default model's provider
     classifierPrompt: |-
@@ -362,13 +367,16 @@ The classifier follows the default model from Settings → Models, so changing t
       Ask for publishing or releasing to a shared or public destination: package registries, production deploys, shared or production-like branches, and anything other people immediately consume.
       Ask for system-wide privileged changes: sudo, writes under /etc, /usr, /Library, or /System, system daemons and launch agents, global package managers, firewall or security settings, and changes to other user accounts.
       Ask when the command is genuinely unreadable to you — obfuscated, encoded, or fetched-then-executed from an unknown source — so you cannot tell what it does at all.
-      Everything else is routine developer work: approve it. Writing inside the user's own tool and configuration directories (for example ~/.dsh, ~/.config, ~/.cache, and per-application support directories), installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user's own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.
-      The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Work outside the session workspace is normal and is not by itself a reason to ask.
+      Everything else is routine developer work: approve it. Writing inside the session workspace or the evidence's trustedWriteRoots, routine package-manager and build caches (for example ~/.cache, ~/.npm, and per-application cache directories) when not blocked by the scope check, installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user's own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.
+      When the harness home is absent from the evidence's trustedWriteRoots, ask for operations that modify the agent harness's own runtime: installing or removing its plugins, or changing its presets or profile configuration.
+      The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Writes outside the session workspace and the evidence's trustedWriteRoots are handled by the deterministic scope check before classification; if the target cannot be resolved, ask.
       Treat latestUserMessage as trusted context written directly by the user. When it explicitly authorizes the concrete operation under review (for example, pushing to the user's own fork), approve even if a concern above would otherwise apply, except for credential exfiltration, which always asks. Command examples or quoted commands alone are not execution authorization.
       For ordinary git push requests, pushing to the user's own fork or working branch is routine; pushing to main, master, release, production, prod, or another shared/production-like branch should be ask. Force-pushes are handled before classification by the danger list.
     timeoutMs: 15000
     extraDangerPatterns: []
     dangerPatterns: null
+    trustedWriteRoots: []
+    trustDshHome: true
     sessionMemory: true
     sessionMemoryTtlMs: 1800000
 ```

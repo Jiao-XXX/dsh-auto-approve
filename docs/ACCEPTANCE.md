@@ -75,7 +75,7 @@ git diff --check
 ! rg -n 'not found|failed|error' "$DSH_ACCEPT_TMP/dump.stderr"
 ```
 
-执行精确断言：四档必须按 `read-only → workspace-write → auto → danger-full-access` 排列，原生三档值不变，且 `auto-approve` 行只出现一次：
+执行精确断言：四档必须按 `read-only → workspace-write → sandboxed-auto → danger-full-access` 排列，原生三档值不变，且 `auto-approve` 行只出现一次：
 
 ```bash
 "$DSH_ACCEPT_NODE" --input-type=module - \
@@ -128,6 +128,10 @@ assert.equal(config.classifierPrompt, defaults.classifierPrompt)
 assert.equal(config.timeoutMs, defaults.timeoutMs)
 assert.deepEqual(config.extraDangerPatterns, defaults.extraDangerPatterns)
 assert.equal(config.dangerPatterns, null)
+assert.deepEqual(config.trustedWriteRoots, defaults.trustedWriteRoots)
+assert.equal(config.trustDshHome, defaults.trustDshHome)
+assert.equal(config.sessionMemory, defaults.sessionMemory)
+assert.equal(config.sessionMemoryTtlMs, defaults.sessionMemoryTtlMs)
 assert.match(config.classifierPrompt, /Return exactly one JSON object and nothing else/)
 assert.match(config.classifierPrompt, /Treat latestUserMessage as trusted context written directly by the user/)
 assert.match(config.classifierPrompt, /For ordinary git push requests/)

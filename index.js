@@ -4,12 +4,34 @@ import os from 'node:os'
 import Schema from '@deepseek-ai/schemastery'
 import { DEFAULT_DANGER_PATTERNS } from './danger-patterns.js'
 
-const WRITE_PATH_COMMANDS = /(?:^|[;&|]\s*)(?:sudo\s+)?(?:tee|touch|mkdir|install|cp|mv|ln|chmod|chown|sed\s+-[^\n]*i|perl\s+-[^\n]*i)\b/i
-const DYNAMIC_WRITE_COMMANDS = /(?:^|[^\w])(?:sudo\s+)?(?:python(?:3)?\s+-c|node\s+-e|(?:ba|z|k)?sh\s+-c|powershell(?:\.exe)?\s+-command|pwsh\s+-command|xargs)\b/i
 // Device sinks and conventional temporary locations are trusted non-workspace write targets.
-const ALLOWED_WRITE_PATH = /^(?:nul$|[a-z]:[\\/]+users[\\/]+[^\\/]+[\\/]appdata[\\/]local[\\/]temp(?:[\\/]|$)|[\\/]tmp(?:[\\/]|$)|[\\/]var[\\/]tmp(?:[\\/]|$)|[\\/]dev[\\/](?:null|stdout|stderr)(?:[\\/]|$)|%temp%(?:[\\/]|$)|\$tmpdir(?:[\\/]|$))/i
+const ALLOWED_WRITE_PATH = /^(?:nul$|[a-z]:[\\/]+users[\\/]+[^\\/]+[\\/]appdata[\\/]local[\\/]temp(?:[\\/]|$)|[\\/]tmp(?:[\\/]|$)|[\\/]var[\\/]tmp(?:[\\/]|$)|[\\/]dev[\\/](?:null|stdout|stderr)(?:[\\/]|$))/i
+// Conventional temporary-directory env prefixes with literal suffixes (no nested expansion or traversal).
+const ALLOWED_TEMP_VAR_PATH = /^(?:\$tmpdir|\$\{tmpdir\}|%temp%|%tmp%)(?:\/[^$%`]*|$)$/i
+const DYNAMIC_EXPANSION = /\$\{|\$[A-Za-z_][A-Za-z0-9_]*|%[^%]+%|\$\(|`|[<>]\(/
+const WINDOWS_ENV_EXPANSION = /%[^%]+%/
 // Only the last operand of these verbs is a write destination; earlier operands are read sources.
-const DESTINATION_COMMANDS = /^(?:install|cp|mv|ln)$/
+const DESTINATION_COMMANDS = new Set(['install', 'cp', 'mv', 'ln'])
+const SIMPLE_WRITE_COMMANDS = new Set(['tee', 'touch', 'mkdir'])
+const MODE_WRITE_COMMANDS = new Set(['chmod', 'chown'])
+const SHELL_WRAPPERS = new Set(['sudo', 'env', 'command', 'nohup', 'nice'])
+const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh'])
+const PYTHON_INTERPRETERS = new Set(['python', 'python3'])
+const POWERSHELL_INTERPRETERS = new Set(['powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'])
+
+function isWindowsDrivePath(value) {
+  return /^[a-z]:[\\/]/i.test(value)
+}
+
+function isPosixAbsolutePath(value) {
+  return value.startsWith('/')
+}
+
+function resolveAbsolutePath(value) {
+  return isWindowsDrivePath(value)
+    ? path.win32.resolve(value)
+    : path.posix.resolve(value)
+}
 
 function normalizePath(value) {
   const text = String(value).replace(/[\\/]+/g, '/')
@@ -18,143 +40,717 @@ function normalizePath(value) {
     : path.posix.normalize(text)
 }
 
+function isAllowedTempVarPath(value) {
+  const original = String(value).replace(/^['"]|['"]$/g, '')
+  if (original.length === 0 || original.includes('\0')) return false
+  return ALLOWED_TEMP_VAR_PATH.test(normalizePath(original))
+}
+
 function isAllowedWritePath(value) {
-  const normalized = normalizePath(value)
-  if (ALLOWED_WRITE_PATH.test(normalized)) return true
+  const original = String(value).replace(/^['"]|['"]$/g, '')
+  if (original.length === 0 || original.includes('\0')) return false
+  const normalized = normalizePath(original)
+  if (ALLOWED_WRITE_PATH.test(normalized) || ALLOWED_TEMP_VAR_PATH.test(normalized)) return true
+  if (!isPosixAbsolutePath(original) && !isWindowsDrivePath(original)) return false
   const temp = normalizePath(os.tmpdir()).replace(/\/+$/, '')
   // A root-only tmpdir is ignored so a degraded value cannot exempt every write.
   if (temp.split('/').filter(Boolean).length <= 1) return false
-  const windows = /^[a-z]:[\\/]/i.test(normalized) || /^[a-z]:[\\/]/i.test(temp)
-  const tempForComparison = windows ? temp.toLowerCase() : temp
-  return isInsideRoot(value, tempForComparison, tempForComparison)
+  const tempRoot = resolveAbsolutePath(os.tmpdir())
+  return isInsideRoot(original, tempRoot, tempRoot)
 }
 
 function isInsideRoot(raw, rootPath, workspacePath) {
   const original = String(raw).replace(/^['"]|['"]$/g, '')
   if (/^~/.test(original) || original.includes('\0')) return false
-  const windows = /^[a-z]:[\\/]/i.test(original) || /^[a-z]:[\\/]/i.test(workspacePath)
-  const api = windows ? path.win32 : path.posix
-  const relative = api.relative(api.resolve(rootPath), api.resolve(api.resolve(workspacePath), original))
-  const compared = windows ? relative.toLowerCase() : relative
-  return compared === '' || (!compared.startsWith('..') && !api.isAbsolute(relative))
+  const rootIsWin = isWindowsDrivePath(rootPath)
+  const targetIsWin = isWindowsDrivePath(original)
+  const workspaceIsWin = typeof workspacePath === 'string' && isWindowsDrivePath(workspacePath)
+  const effectiveTargetIsWin = targetIsWin || (!isPosixAbsolutePath(original) && workspaceIsWin)
+  if (effectiveTargetIsWin !== rootIsWin) return false
+  const api = rootIsWin ? path.win32 : path.posix
+  const resolvedRoot = api.resolve(rootPath)
+  const resolvedTarget = api.isAbsolute(original)
+    ? api.resolve(original)
+    : api.resolve(api.resolve(workspacePath), original)
+  const relative = api.relative(resolvedRoot, resolvedTarget)
+  const compared = rootIsWin ? relative.toLowerCase() : relative
+  return compared === ''
+    || (compared !== '..' && !compared.startsWith(`..${api.sep}`) && !api.isAbsolute(relative))
 }
 
-function isOutsideTrustedRoots(raw, workspacePath, roots = []) {
+function expandHomePath(original) {
+  if (original === '~') return os.homedir()
+  if (original.startsWith('~/') || original.startsWith('~\\')) {
+    return path.join(os.homedir(), original.slice(2))
+  }
+  return original
+}
+
+function isOutsideTrustedRoots(raw, workspacePath, roots = [], effectiveCwd = workspacePath) {
   const original = String(raw).replace(/^['"]|['"]$/g, '')
   if (/^~[^\\/]/.test(original)) return true
-  const value = original.startsWith('~/') || original.startsWith('~\\')
-    ? path.join(os.homedir(), original.slice(2))
-    : original
+  const value = expandHomePath(original)
   if (value.includes('\0')) return true
-  const windows = /^[a-z]:[\\/]/i.test(value) || /^[a-z]:[\\/]/i.test(workspacePath)
-  const api = windows ? path.win32 : path.posix
-  const root = api.resolve(workspacePath)
-  const target = api.resolve(root, value)
-  const relative = api.relative(root, target)
-  const compared = windows ? relative.toLowerCase() : relative
-  const outside = compared !== '' && (compared === '..' || compared.startsWith(`..${api.sep}`) || api.isAbsolute(relative))
+  const baseCwd = typeof effectiveCwd === 'string' && effectiveCwd.length > 0 ? effectiveCwd : workspacePath
+  const valueIsWin = isWindowsDrivePath(value)
+  const baseIsWin = isWindowsDrivePath(baseCwd)
+  const api = valueIsWin || (!isPosixAbsolutePath(value) && baseIsWin) ? path.win32 : path.posix
+  const resolvedTarget = api.isAbsolute(value)
+    ? api.resolve(value)
+    : api.resolve(api.resolve(baseCwd), value)
+  if (isInsideRoot(resolvedTarget, workspacePath, workspacePath)) return false
   // Configured absolute roots extend the trusted write boundary beyond the workspace.
-  return outside && roots.every(trustedRoot => !isInsideRoot(target, trustedRoot, workspacePath))
+  return roots.every(trustedRoot => !isInsideRoot(resolvedTarget, trustedRoot, workspacePath))
 }
 
-function shellTokens(value) {
-  return [...String(value).matchAll(/"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|([^\s;&|]+)/g)]
-    .map(match => match[1] ?? match[2] ?? match[3])
+function hasDynamicExpansion(token) {
+  const value = typeof token === 'string' ? token : token.value
+  const singleQuoted = typeof token === 'object' && token !== null && token.quoted === 'single'
+  return singleQuoted ? WINDOWS_ENV_EXPANSION.test(value) : DYNAMIC_EXPANSION.test(value)
 }
 
-function extractWriteTargets(command) {
-  const targets = []
-  for (const match of String(command).matchAll(/(?<![<])(?:[0-9]+)?(?:>>|>|>&|&>)\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|([^\s;&|]+))/g)) {
-    targets.push(match[1] ?? match[2] ?? match[3])
-  }
-  for (const match of String(command).matchAll(/(?:^|[;&|]\s*)(?:sudo\s+)?(tee|touch|mkdir|install|cp|mv|ln|chmod|chown|(?:sed|perl)\s+-[^\n]*i)\b([^\n;&|]*)/gi)) {
-    const verb = match[1].toLowerCase()
-    if (DESTINATION_COMMANDS.test(verb)) {
-      // Unparseable shapes return undefined and fall back to collecting every path-like token below.
-      const destination = copyDestination(verb, match[2])
-      if (destination !== undefined) {
-        if (destination !== '') targets.push(destination)
-        continue
+/**
+ * Quote-aware shell splitter that separates unquoted command segments, words,
+ * and output redirections while leaving quoted operators (e.g. `>=`, `jq`
+ * comparisons, commit messages) untouched.
+ */
+function parseShellSegments(command) {
+  const input = String(command)
+  const segments = []
+  let words = []
+  let redirections = []
+  let pendingRedir = null
+
+  let buf = ''
+  let hasToken = false
+  let sawSingle = false
+  let sawDouble = false
+  let sawUnquoted = false
+
+  const finishToken = () => {
+    if (!hasToken) return
+    const quoted = sawSingle && !sawDouble && !sawUnquoted
+      ? 'single'
+      : sawDouble && !sawSingle && !sawUnquoted
+        ? 'double'
+        : !sawSingle && !sawDouble
+          ? 'none'
+          : 'mixed'
+    const token = { value: buf, quoted }
+    buf = ''
+    hasToken = false
+    sawSingle = false
+    sawDouble = false
+    sawUnquoted = false
+
+    if (pendingRedir !== null) {
+      const redir = pendingRedir
+      pendingRedir = null
+      if (redir.kind === 'output') {
+        if (redir.fdDupCandidate && /^(?:[0-9]+|-)$/.test(token.value)) return
+        redirections.push({ op: redir.op, target: token })
       }
+      return
     }
-    for (const token of shellTokens(match[2])) {
-      if (!token.startsWith('-') && (token.includes('/') || token.includes('\\') || token.startsWith('~') || token === '.' || token === '..')) targets.push(token)
+    words.push(token)
+  }
+
+  const finishSegment = () => {
+    finishToken()
+    if (pendingRedir !== null) {
+      if (pendingRedir.kind === 'output') {
+        redirections.push({ op: pendingRedir.op, target: undefined })
+      }
+      pendingRedir = null
+    }
+    if (words.length > 0 || redirections.length > 0) {
+      segments.push({ words, redirections })
+      words = []
+      redirections = []
     }
   }
-  return targets
-}
 
-/** Return the write destination of a cp/mv/ln/install invocation, or undefined when unparseable. */
-function copyDestination(verb, rest) {
-  const tokens = shellTokens(rest)
-  const operands = []
-  let targetDirectory
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]
-    if (token === '--') {
-      operands.push(...tokens.slice(index + 1))
-      break
+  const startRedir = (kind, op, fdDupCandidate = false) => {
+    if (pendingRedir !== null && pendingRedir.kind === 'output') {
+      redirections.push({ op: pendingRedir.op, target: undefined })
     }
-    if (token.startsWith('--')) {
-      const target = /^--target-directory(?:=(.*))?$/.exec(token)
-      if (target !== null) {
-        if (target[1] !== undefined) targetDirectory = target[1]
-        else if (tokens[index + 1] !== undefined) targetDirectory = tokens[++index]
-        else return undefined
-      } else if (/^--(?:suffix|mode|owner|group|context|strip-program|preserve|backup)(?!=)/.test(token)) {
-        if (tokens[index + 1] === undefined) return undefined
-        index += 1
-      } else if (verb === 'install' && /^--directory$/.test(token)) {
-        return undefined
-      } else if (/^--(?:no-target-directory|interactive|force|link|symbolic|directory|verbose|update|archive|recursive|no-clobber|strip|compare|preserve-timestamps|parents|attributes-only|one-file-system|copy-contents|dereference|no-dereference|relative|logical|physical|sparse|reflink)(?==|$)/.test(token)) {
-        continue
-      } else if (!token.includes('=')) {
-        return undefined
+    pendingRedir = { kind, op, fdDupCandidate }
+  }
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    const next = input[i + 1]
+
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      finishToken()
+      continue
+    }
+
+    if (ch === '\n' || ch === ';') {
+      finishSegment()
+      continue
+    }
+
+    if (ch === '#' && !hasToken) {
+      while (i < input.length && input[i] !== '\n') i += 1
+      finishSegment()
+      continue
+    }
+
+    if (ch === '(' || ch === ')') {
+      finishSegment()
+      continue
+    }
+
+    if ((ch === '{' || ch === '}') && !hasToken && (next === undefined || /\s|;|\n/.test(next))) {
+      finishSegment()
+      continue
+    }
+
+    if (ch === '\'') {
+      hasToken = true
+      sawSingle = true
+      i += 1
+      while (i < input.length && input[i] !== '\'') {
+        buf += input[i]
+        i += 1
       }
       continue
     }
-    if (token.startsWith('-') && token !== '-') {
-      for (let position = 1; position < token.length; position += 1) {
-        const letter = token[position]
+
+    if (ch === '"') {
+      hasToken = true
+      sawDouble = true
+      i += 1
+      while (i < input.length && input[i] !== '"') {
+        if (input[i] === '\\' && i + 1 < input.length && '"\\`$\n'.includes(input[i + 1])) {
+          buf += input[i + 1]
+          i += 2
+          continue
+        }
+        buf += input[i]
+        i += 1
+      }
+      continue
+    }
+
+    if (ch === '\\' && next !== undefined && ' \t"\';|&<>'.includes(next)) {
+      hasToken = true
+      sawUnquoted = true
+      buf += next
+      i += 1
+      continue
+    }
+
+    // Handle &>, &>>, &&, and background &.
+    if (ch === '&') {
+      if (next === '>') {
+        finishToken()
+        if (input[i + 2] === '>') {
+          startRedir('output', '&>>', false)
+          i += 2
+        } else {
+          startRedir('output', '&>', false)
+          i += 1
+        }
+        continue
+      }
+      finishSegment()
+      if (next === '&') i += 1
+      continue
+    }
+
+    // Handle ||, |&, and |.
+    if (ch === '|') {
+      finishSegment()
+      if (next === '|' || next === '&') i += 1
+      continue
+    }
+
+    // Handle command substitution $(...) and process substitution <(...) / >(...) as single tokens
+    // so dynamic checks see them intact (e.g. `echo x > $(mktemp)`).
+    if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
+      hasToken = true
+      sawUnquoted = true
+      let depth = 1
+      buf += ch + next
+      i += 2
+      while (i < input.length && depth > 0) {
+        if (input[i] === '(') depth += 1
+        else if (input[i] === ')') depth -= 1
+        buf += input[i]
+        i += 1
+      }
+      i -= 1
+      continue
+    }
+
+    // Handle output redirections: [fd]>, [fd]>>, [fd]>|, [fd]>&, <>
+    if (ch === '>' || (ch === '<' && next === '>')) {
+      const hasFdPrefix = hasToken && !sawSingle && !sawDouble && /^[0-9]+$/.test(buf)
+      if (hasFdPrefix) {
+        buf = ''
+        hasToken = false
+        sawUnquoted = false
+      } else {
+        finishToken()
+      }
+      if (ch === '<' && next === '>') {
+        startRedir('output', '<>', false)
+        i += 1
+      } else if (next === '>') {
+        startRedir('output', '>>', false)
+        i += 1
+      } else if (next === '|') {
+        startRedir('output', '>|', false)
+        i += 1
+      } else if (next === '&') {
+        // `2>&1` and `>&2` duplicate/close FDs; `>&file` writes to a file.
+        startRedir('output', '>&', true)
+        i += 1
+      } else {
+        startRedir('output', '>', false)
+      }
+      continue
+    }
+
+    // Handle input redirections: <, <<, <<-, <<<, <&
+    if (ch === '<') {
+      const hasFdPrefix = hasToken && !sawSingle && !sawDouble && /^[0-9]+$/.test(buf)
+      if (hasFdPrefix) {
+        buf = ''
+        hasToken = false
+        sawUnquoted = false
+      } else {
+        finishToken()
+      }
+      if (next === '<' && input[i + 2] === '<') {
+        startRedir('input', '<<<')
+        i += 2
+      } else if (next === '<' && input[i + 2] === '-') {
+        startRedir('input', '<<-')
+        i += 2
+      } else if (next === '<' || next === '&') {
+        startRedir('input', ch + next)
+        i += 1
+      } else {
+        startRedir('input', '<')
+      }
+      continue
+    }
+
+    hasToken = true
+    sawUnquoted = true
+    buf += ch
+  }
+
+  finishSegment()
+  return segments
+}
+
+function commandBasename(word) {
+  const normalized = String(word).replace(/\\+/g, '/')
+  const slash = normalized.lastIndexOf('/')
+  return (slash >= 0 ? normalized.slice(slash + 1) : normalized).toLowerCase()
+}
+
+/** Strip leading env assignments and wrapper verbs (`sudo`, `env`, `command`, `nohup`, `nice`). */
+function unwrapSegmentCommand(words) {
+  let index = 0
+  while (index < words.length) {
+    const value = words[index].value
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(value)) {
+      index += 1
+      continue
+    }
+    const base = commandBasename(value)
+    if (!SHELL_WRAPPERS.has(base)) break
+    index += 1
+    while (index < words.length) {
+      const arg = words[index].value
+      if (arg === '--') {
+        index += 1
+        break
+      }
+      if (base === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+        index += 1
+        continue
+      }
+      if (!arg.startsWith('-') || arg === '-') break
+      index += 1
+      if ((base === 'sudo' && /^-(?:u|g|C|D|h|p|r|t|T|U)$/.test(arg))
+        || (base === 'env' && /^-(?:u|C|S)$/.test(arg))
+        || (base === 'nice' && arg === '-n')) {
+        index += 1
+      }
+    }
+  }
+  return index < words.length
+    ? { verb: commandBasename(words[index].value), args: words.slice(index + 1) }
+    : undefined
+}
+
+function isDynamicCommand(verb, args) {
+  if (verb === 'xargs' || verb === 'eval') return true
+  if (PYTHON_INTERPRETERS.has(verb)) {
+    for (const { value } of args) {
+      if (value === '--') break
+      if (value === '-c' || /^-[A-Za-z]*c$/.test(value)) return true
+      if (!value.startsWith('-')) break
+    }
+    return false
+  }
+  if (verb === 'node' || verb === 'node.exe') {
+    for (const { value } of args) {
+      if (value === '--') break
+      if (value === '-e' || value === '--eval' || value === '-p' || value === '--print'
+        || /^--(?:eval|print)=/.test(value)) return true
+      if (!value.startsWith('-')) break
+    }
+    return false
+  }
+  if (SHELL_INTERPRETERS.has(verb)) {
+    for (const { value } of args) {
+      if (value === '--') break
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(value)) return true
+      if (!value.startsWith('-')) break
+    }
+    return false
+  }
+  if (POWERSHELL_INTERPRETERS.has(verb)) {
+    return args.some(({ value }) => /^-(?:c|cmd|command|e|ec|enc|encodedcommand)$/i.test(value))
+  }
+  return false
+}
+
+/** Return destination classification of a cp/mv/ln/install invocation. */
+function copyDestination(verb, argTokens) {
+  const operands = []
+  let targetDirectory
+  for (let index = 0; index < argTokens.length; index += 1) {
+    const token = argTokens[index]
+    const value = token.value
+    if (value === '--') {
+      operands.push(...argTokens.slice(index + 1))
+      break
+    }
+    if (value.startsWith('--')) {
+      const target = /^--target-directory(?:=(.*))?$/.exec(value)
+      if (target !== null) {
+        if (target[1] !== undefined) targetDirectory = { value: target[1], quoted: token.quoted }
+        else if (argTokens[index + 1] !== undefined) targetDirectory = argTokens[++index]
+        else return { kind: 'unresolved' }
+      } else if (/^--(?:suffix|mode|owner|group|context|strip-program|preserve|backup)(?!=)/.test(value)) {
+        if (argTokens[index + 1] === undefined) return { kind: 'unresolved' }
+        index += 1
+      } else if (verb === 'install' && /^--directory$/.test(value)) {
+        return { kind: 'all-operands' }
+      } else if (/^--(?:no-target-directory|interactive|force|link|symbolic|directory|verbose|update|archive|recursive|no-clobber|strip|compare|preserve-timestamps|parents|attributes-only|one-file-system|copy-contents|dereference|no-dereference|relative|logical|physical|sparse|reflink)(?==|$)/.test(value)) {
+        continue
+      } else if (!value.includes('=')) {
+        return { kind: 'all-operands' }
+      }
+      continue
+    }
+    if (value.startsWith('-') && value !== '-') {
+      for (let position = 1; position < value.length; position += 1) {
+        const letter = value[position]
         if (letter === 't') {
-          const inline = token.slice(position + 1)
-          if (inline.length > 0) targetDirectory = inline
-          else if (tokens[index + 1] !== undefined) targetDirectory = tokens[++index]
-          else return undefined
+          const inline = value.slice(position + 1)
+          if (inline.length > 0) targetDirectory = { value: inline, quoted: token.quoted }
+          else if (argTokens[index + 1] !== undefined) targetDirectory = argTokens[++index]
+          else return { kind: 'unresolved' }
           break
         }
         if ('SgmoZ'.includes(letter)) {
-          const inline = token.slice(position + 1)
+          const inline = value.slice(position + 1)
           if (inline.length === 0) {
-            if (tokens[index + 1] === undefined) return undefined
+            if (argTokens[index + 1] === undefined) return { kind: 'unresolved' }
             index += 1
           }
           break
         }
-        if (verb === 'install' && letter === 'd') return undefined
+        if (verb === 'install' && letter === 'd') return { kind: 'all-operands' }
         if ('bCcDdFfiLlnPpRrsStTuvxZz'.includes(letter)) continue
-        return undefined
+        return { kind: 'all-operands' }
       }
       continue
     }
     operands.push(token)
   }
-  if (targetDirectory !== undefined) return targetDirectory
-  return operands.length > 0 ? operands.at(-1) : undefined
+  if (targetDirectory !== undefined) {
+    return targetDirectory.value.length > 0 ? { kind: 'target', token: targetDirectory } : { kind: 'unresolved' }
+  }
+  return operands.length > 0 ? { kind: 'target', token: operands.at(-1) } : { kind: 'unresolved' }
+}
+
+function extractSimpleWriteTargets(verb, argTokens) {
+  const targets = []
+  let afterDoubleDash = false
+  for (let i = 0; i < argTokens.length; i += 1) {
+    const token = argTokens[i]
+    const value = token.value
+    if (!afterDoubleDash && value === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && value.startsWith('-') && value !== '-') {
+      if ((verb === 'mkdir' && (/^-(?:m|Z)$/.test(value) || /^--(?:mode|context)$/.test(value)))
+        || (verb === 'touch' && (/^-(?:d|r|t)$/.test(value) || /^--(?:date|reference)$/.test(value)))) {
+        i += 1
+      }
+      continue
+    }
+    targets.push(token)
+  }
+  return targets
+}
+
+function extractModeWriteTargets(argTokens) {
+  const operands = []
+  let hasReference = false
+  let afterDoubleDash = false
+  for (let i = 0; i < argTokens.length; i += 1) {
+    const token = argTokens[i]
+    const value = token.value
+    if (!afterDoubleDash && value === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && value.startsWith('--')) {
+      if (value === '--reference') {
+        hasReference = true
+        i += 1
+      } else if (value.startsWith('--reference=')) {
+        hasReference = true
+      }
+      continue
+    }
+    if (!afterDoubleDash && value.startsWith('-') && value !== '-') {
+      // `chmod -x file` uses a leading `-` as the symbolic mode rather than a flag.
+      if (/^-[rwxXstugo]+$/.test(value) && operands.length === 0 && !hasReference) {
+        operands.push(token)
+      }
+      continue
+    }
+    operands.push(token)
+  }
+  return hasReference ? operands : operands.slice(1)
+}
+
+function extractInPlaceTargets(verb, argTokens) {
+  let inPlace = false
+  let hasScriptFlag = false
+  let afterDoubleDash = false
+  const operands = []
+  for (let i = 0; i < argTokens.length; i += 1) {
+    const token = argTokens[i]
+    const value = token.value
+    if (!afterDoubleDash && value === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && value.startsWith('--')) {
+      if (value === '--in-place' || value.startsWith('--in-place=')) {
+        inPlace = true
+      } else if (value === '--expression' || value === '--file') {
+        hasScriptFlag = true
+        i += 1
+      } else if (value.startsWith('--expression=') || value.startsWith('--file=')) {
+        hasScriptFlag = true
+      }
+      continue
+    }
+    if (!afterDoubleDash && value.startsWith('-') && value !== '-') {
+      if (verb === 'sed') {
+        if (value === '-i') {
+          inPlace = true
+          // BSD sed requires a backup suffix token (commonly `''` or `.bak`) right after `-i`.
+          const next = argTokens[i + 1]
+          if (next !== undefined && (next.value === '' || (/^\.[A-Za-z0-9_-]+$/.test(next.value) && argTokens.length - i > 3))) {
+            i += 1
+          }
+          continue
+        }
+        if (value.startsWith('-i')) {
+          inPlace = true
+          continue
+        }
+        if (value === '-e' || value === '-f') {
+          hasScriptFlag = true
+          i += 1
+          continue
+        }
+        if (/^-[A-Za-z]*[ef]/.test(value)) {
+          hasScriptFlag = true
+          continue
+        }
+        if (/^-[A-Za-z]*i/.test(value)) {
+          inPlace = true
+          continue
+        }
+      } else if (verb === 'perl') {
+        if (/^-[A-Za-z]*i/.test(value)) inPlace = true
+        if (value === '-e' || value === '-E' || /^-[A-Za-z]*[eE]$/.test(value)) {
+          hasScriptFlag = true
+          i += 1
+          continue
+        }
+        if (/^-[A-Za-z]*[eE]/.test(value)) {
+          hasScriptFlag = true
+          continue
+        }
+      }
+      continue
+    }
+    operands.push(token)
+  }
+  if (!inPlace) return null
+  return hasScriptFlag ? operands : operands.slice(1)
+}
+
+function advanceEffectiveCwd(args, currentCwd) {
+  let target
+  for (let i = 0; i < args.length; i += 1) {
+    const value = args[i].value
+    if (value === '--') {
+      target = args[i + 1]
+      break
+    }
+    if (value.startsWith('-') && value !== '-') continue
+    target = args[i]
+    break
+  }
+  if (target === undefined) return os.homedir()
+  if (target.value === '-' || hasDynamicExpansion(target) || /^~[^\\/]/.test(target.value)) {
+    return undefined
+  }
+  const expanded = expandHomePath(target.value)
+  if (isWindowsDrivePath(expanded)) return path.win32.resolve(expanded)
+  if (isPosixAbsolutePath(expanded)) return path.posix.resolve(expanded)
+  if (currentCwd === undefined) return undefined
+  const api = isWindowsDrivePath(currentCwd) ? path.win32 : path.posix
+  return api.resolve(api.resolve(currentCwd), expanded)
+}
+
+function extractSegmentWrites(segment) {
+  const targets = []
+  let writeCandidate = false
+  let unresolved = false
+
+  for (const redir of segment.redirections) {
+    writeCandidate = true
+    if (redir.target === undefined || redir.target.value.length === 0) {
+      unresolved = true
+    } else {
+      targets.push(redir.target)
+    }
+  }
+
+  const cmd = unwrapSegmentCommand(segment.words)
+  if (cmd === undefined) {
+    return { writeCandidate, dynamicCommand: false, unresolved, targets, cdArgs: null }
+  }
+
+  const { verb, args } = cmd
+  if (verb === 'cd' || verb === 'pushd') {
+    return { writeCandidate, dynamicCommand: false, unresolved, targets, cdArgs: args }
+  }
+  if (isDynamicCommand(verb, args)) {
+    return { writeCandidate: true, dynamicCommand: true, unresolved: true, targets, cdArgs: null }
+  }
+
+  if (DESTINATION_COMMANDS.has(verb)) {
+    writeCandidate = true
+    const result = copyDestination(verb, args)
+    if (result.kind === 'target') {
+      targets.push(result.token)
+    } else if (result.kind === 'all-operands') {
+      let found = false
+      for (const token of args) {
+        if (!token.value.startsWith('-') && token.value.length > 0) {
+          targets.push(token)
+          found = true
+        }
+      }
+      if (!found) unresolved = true
+    } else {
+      unresolved = true
+    }
+  } else if (SIMPLE_WRITE_COMMANDS.has(verb)) {
+    const simpleTargets = extractSimpleWriteTargets(verb, args)
+    // Bare `tee` with no file operands only writes to stdout.
+    if (verb !== 'tee' || simpleTargets.length > 0) {
+      writeCandidate = true
+      if (simpleTargets.length === 0) unresolved = true
+      else targets.push(...simpleTargets)
+    }
+  } else if (MODE_WRITE_COMMANDS.has(verb)) {
+    writeCandidate = true
+    const modeTargets = extractModeWriteTargets(args)
+    if (modeTargets.length === 0) unresolved = true
+    else targets.push(...modeTargets)
+  } else if (verb === 'sed' || verb === 'perl') {
+    const inPlaceTargets = extractInPlaceTargets(verb, args)
+    if (inPlaceTargets !== null) {
+      writeCandidate = true
+      if (inPlaceTargets.length === 0) unresolved = true
+      else targets.push(...inPlaceTargets)
+    }
+  }
+
+  return { writeCandidate, dynamicCommand: false, unresolved, targets, cdArgs: null }
+}
+
+/** Extract all file paths mutated by an `apply_patch` payload, or null when malformed. */
+function extractApplyPatchTargets(toolArguments) {
+  let input
+  try {
+    const parsed = JSON.parse(toolArguments ?? '')
+    input = parsed !== null && typeof parsed === 'object' ? parsed.input : undefined
+  } catch {
+    return null
+  }
+  if (typeof input !== 'string' || input.length === 0) return null
+  const lines = input.replace(/\r\n/g, '\n').split('\n')
+  const beginIndex = lines.findIndex(line => line.trim() === '*** Begin Patch')
+  const endIndex = lines.findIndex((line, index) => index > beginIndex && line.trim() === '*** End Patch')
+  if (beginIndex === -1 || endIndex === -1) return null
+  const targets = []
+  for (let i = beginIndex + 1; i < endIndex; i += 1) {
+    const match = /^\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)$/.exec(lines[i])
+    if (match === null) continue
+    const target = match[1].trim()
+    if (target.length === 0) return null
+    targets.push(target)
+  }
+  return targets.length > 0 ? targets : null
 }
 
 /** Detect explicit writes outside the workspace and trusted roots, allowing device sinks and temp paths. */
 export function findOutsideWorkspaceWrite(command, workspacePath, trustedWriteRoots = []) {
   if (typeof command !== 'string' || typeof workspacePath !== 'string' || workspacePath.length === 0) return undefined
-  for (const raw of extractWriteTargets(command)) {
-    if (!isAllowedWritePath(raw) && isOutsideTrustedRoots(raw, workspacePath, trustedWriteRoots)) return raw
+  let effectiveCwd = workspacePath
+  for (const segment of parseShellSegments(command)) {
+    const info = extractSegmentWrites(segment)
+    for (const token of info.targets) {
+      const raw = token.value
+      if (isAllowedTempVarPath(raw)) continue
+      if (hasDynamicExpansion(token)) continue
+      if (isAllowedWritePath(raw)) continue
+      if (effectiveCwd === undefined || isOutsideTrustedRoots(raw, workspacePath, trustedWriteRoots, effectiveCwd)) {
+        return raw
+      }
+    }
+    if (info.cdArgs !== null) {
+      effectiveCwd = advanceEffectiveCwd(info.cdArgs, effectiveCwd)
+    }
   }
   return undefined
 }
 
 function writeScopeViolation(command, workspacePath, toolName, toolArguments, trustedWriteRoots = []) {
-  const isFileMutationTool = toolName === 'write' || toolName === 'edit'
-  if (isFileMutationTool) {
+  if (toolName === 'write' || toolName === 'edit') {
     let rawTarget
     try {
       const parsed = JSON.parse(toolArguments ?? '')
@@ -168,16 +764,44 @@ function writeScopeViolation(command, workspacePath, toolName, toolArguments, tr
       ? rawTarget
       : undefined
   }
+  if (toolName === 'apply_patch') {
+    const targets = extractApplyPatchTargets(toolArguments)
+    if (targets === null) return 'unresolved-write-target'
+    if (typeof workspacePath !== 'string' || workspacePath.length === 0) return targets[0]
+    for (const rawTarget of targets) {
+      if (!isAllowedWritePath(rawTarget) && isOutsideTrustedRoots(rawTarget, workspacePath, trustedWriteRoots)) {
+        return rawTarget
+      }
+    }
+    return undefined
+  }
   if (typeof command !== 'string') return undefined
-  const dynamicCandidate = DYNAMIC_WRITE_COMMANDS.test(command)
-  const writeCandidate = dynamicCandidate || WRITE_PATH_COMMANDS.test(command) || /(?<![<])(?:[0-9]+)?(?:>>|>|>&|&>)\s*/.test(command)
-  if (typeof workspacePath !== 'string' || workspacePath.length === 0) return writeCandidate ? 'unresolved-write-target' : undefined
-  if (!writeCandidate) return undefined
-  if (dynamicCandidate) return 'unresolved-write-target'
-  if (/\$\{|\$[A-Za-z_][A-Za-z0-9_]*|%[^%]+%/.test(command)) return 'dynamic-write-target'
-  const targets = extractWriteTargets(command)
-  if (targets.length === 0) return 'unresolved-write-target'
-  return findOutsideWorkspaceWrite(command, workspacePath, trustedWriteRoots)
+
+  const hasWorkspace = typeof workspacePath === 'string' && workspacePath.length > 0
+  let effectiveCwd = hasWorkspace ? workspacePath : undefined
+  for (const segment of parseShellSegments(command)) {
+    const info = extractSegmentWrites(segment)
+    if (info.writeCandidate) {
+      if (!hasWorkspace) return 'unresolved-write-target'
+      if (info.dynamicCommand || info.unresolved) return 'unresolved-write-target'
+      for (const token of info.targets) {
+        const raw = token.value
+        if (isAllowedTempVarPath(raw)) continue
+        if (hasDynamicExpansion(token)) return 'dynamic-write-target'
+        if (isAllowedWritePath(raw)) continue
+        if (effectiveCwd === undefined && !isPosixAbsolutePath(raw) && !isWindowsDrivePath(raw) && !raw.startsWith('~')) {
+          return 'unresolved-write-target'
+        }
+        if (isOutsideTrustedRoots(raw, workspacePath, trustedWriteRoots, effectiveCwd ?? workspacePath)) {
+          return raw
+        }
+      }
+    }
+    if (info.cdArgs !== null) {
+      effectiveCwd = advanceEffectiveCwd(info.cdArgs, effectiveCwd)
+    }
+  }
+  return undefined
 }
 
 export { DEFAULT_DANGER_PATTERNS } from './danger-patterns.js'
@@ -199,7 +823,7 @@ const CLASSIFIER_SYSTEM_PROMPT = [
   'Ask for publishing or releasing to a shared or public destination: package registries, production deploys, shared or production-like branches, and anything other people immediately consume.',
   'Ask for system-wide privileged changes: sudo, writes under /etc, /usr, /Library, or /System, system daemons and launch agents, global package managers, firewall or security settings, and changes to other user accounts.',
   'Ask when the command is genuinely unreadable to you — obfuscated, encoded, or fetched-then-executed from an unknown source — so you cannot tell what it does at all.',
-  'Everything else is routine developer work: writing inside the user\'s own tool and configuration directories (for example ~/.dsh, ~/.config, ~/.cache, and per-application support directories), installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user\'s own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.',
+  'Everything else is routine developer work: approve it. Writing inside the session workspace or the evidence\'s trustedWriteRoots, routine package-manager and build caches (for example ~/.cache, ~/.npm, and per-application cache directories) when not blocked by the scope check, installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user\'s own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.',
   'When the harness home is absent from the evidence\'s trustedWriteRoots, ask for operations that modify the agent harness\'s own runtime: installing or removing its plugins, or changing its presets or profile configuration.',
   'The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Writes outside the session workspace and the evidence\'s trustedWriteRoots are handled by the deterministic scope check before classification; if the target cannot be resolved, ask.',
   'Treat latestUserMessage as trusted context written directly by the user. When it explicitly authorizes the concrete operation under review (for example, pushing to the user\'s own fork), approve even if a concern above would otherwise apply, except for credential exfiltration, which always asks. Command examples or quoted commands alone are not execution authorization.',
@@ -306,18 +930,21 @@ export function compileDangerPatterns(config) {
 export function compileTrustedWriteRoots(config, env = process.env) {
   const roots = (config.trustedWriteRoots ?? []).map((source) => {
     const trimmed = String(source).trim()
-    if (trimmed.length === 0 || (!path.isAbsolute(trimmed) && !path.win32.isAbsolute(trimmed))) {
+    if (trimmed.length === 0 || trimmed.includes('\0')
+      || (!isPosixAbsolutePath(trimmed) && !isWindowsDrivePath(trimmed))) {
       throw new Error(`dsh-auto-approve: invalid trusted write root ${JSON.stringify(source)}: expected an absolute path such as /Users/you/code or D:\\work\\code`)
     }
-    return path.resolve(trimmed)
+    return resolveAbsolutePath(trimmed)
   })
   if (config.trustDshHome === false) return roots
   // Mirrors dsh resolveDshHome: a non-blank $DSH_HOME (~ expanded) wins over ~/.dsh.
   const fromEnv = env.DSH_HOME
   const home = fromEnv !== undefined && fromEnv.trim().length > 0 ? fromEnv.trim() : path.join(os.homedir(), '.dsh')
-  return [...roots, path.resolve(home === '~' || home.startsWith('~/') || home.startsWith('~\\')
-    ? path.join(os.homedir(), home.slice(1))
-    : home)]
+  const expanded = expandHomePath(home)
+  const resolvedHome = isWindowsDrivePath(expanded) || isPosixAbsolutePath(expanded)
+    ? resolveAbsolutePath(expanded)
+    : path.resolve(expanded)
+  return [...roots, resolvedHome]
 }
 
 /** Return the first deterministic danger match, if any. */
@@ -690,13 +1317,14 @@ function cancellationDetail(req, lifetimeSignal) {
 }
 
 /** Build the waterfall listener separately so unit tests can exercise it directly. */
-export function createApprovalHandler(ctx, config, patterns, trustedWriteRoots = [], lifecycle = {}) {
+export function createApprovalHandler(ctx, config, patterns, lifecycle = {}) {
   const trackClassification = lifecycle.trackClassification
     ?? (operation => Promise.resolve().then(operation))
   const lifetimeSignal = lifecycle.signal
   const recordDecision = lifecycle.recordDecision
   const trackIteratorCleanup = lifecycle.trackIteratorCleanup
   const memory = lifecycle.memory
+  const trustedWriteRoots = lifecycle.trustedWriteRoots ?? []
   return async (req, next) => {
     let command
     let reportCommand
@@ -868,12 +1496,13 @@ export function apply(ctx, config = {}) {
 
     const disposeListener = ctx.on(
       'approval/request',
-      createApprovalHandler(ctx, resolved, patterns, trustedWriteRoots, {
+      createApprovalHandler(ctx, resolved, patterns, {
         signal: lifetime.signal,
         trackClassification,
         trackIteratorCleanup,
         recordDecision: row => { appendReportRow(reportBySession, row) },
         memory,
+        trustedWriteRoots,
       }),
       { prepend: true },
     )

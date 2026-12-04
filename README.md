@@ -39,22 +39,22 @@ Sandboxed Auto 是 `workspace-write` 之上的低打扰安全层：保留同一�
 
 ## 与官方 Auto review 的区别
 
-dsh 0.1.7 起随安装附带一个**实验性**的官方权限档 **Auto review**（包 `@deepseek-ai/dsh-experimental-auto-review`，档位 id `auto`，默认关闭，在侧栏「插件」页开启）。它与本插件名字相近，但走的是相反的路线：
+dsh 0.1.7 起随安装附带一个**实验性**的官方权限档 **Auto review**（包 `@deepseek-ai/dsh-experimental-auto-review`，档位 id `auto`，默认关闭，在侧栏「插件」页开启；0.2.2 起补齐了拒绝转人工、Headless 支持与连续调用的历史上下文 KV Cache 复用）。它与本插件名字相近，但走的是相反的路线：
 
 | | 官方 Auto review | Sandboxed Auto（本插件） |
 | --- | --- | --- |
-| 沙箱 | **无沙箱**（Full access） | **保留** workspace-write 沙箱 |
-| 审查范围 | 每一次工具调用 | 仅沙箱升级（实测约占全部调用的 2%） |
-| 审查模型 | 当前 agent 的模型，不可更换 | 可配置，可换更便宜的模型 |
-| 确定性兜底 | 无 | 危险清单先于分类器执行且不可推翻 |
-| 可配置项 | 无 | 提示词、超时、危险规则、会话记忆 |
-| 审查失败时 | 调用失败，不执行 | 转人工审批 |
-| 可用形态 | 需开启 Web 层；Headless 不可用；不能设为新会话默认档 | Web / TUI / Desktop / Headless，可设为默认档 |
+| 沙箱 | **无沙箱**（Full access）；PTC 内直接 Node 效果不在审查范围内 | **保留** workspace-write 硬沙箱 |
+| 审查范围 | 每一次原生及 PTC 内层工具调用（支持前缀缓存复用） | 仅沙箱升级（实测约占全部调用的 2%） |
+| 审查模型 | 当前 agent 的模型（沿用默认 reasoning），不可更换 | 可配置，可换更便宜、更快的分类模型 |
+| 确定性兜底 | 无 | 危险清单 + 工作区写入范围检查先于分类器执行且不可推翻 |
+| 可配置项 | 无 | 提示词、超时、危险规则、可信写入根、`trustDshHome`、会话记忆 |
+| 拒绝与失败时 | 审查拒绝在 `ask` 策略下转人工；技术失败直接使调用失败 | 拒绝、超时、格式错误或插件异常一律转人工审批 |
+| 可用形态 | 仍为 `EXP`，需显式启用（Web / Desktop / Headless）；不能设为新会话默认档 | Web / TUI / Desktop / Headless，可设为新会话默认档 |
 | 审计 | 风险分级、推理与原始响应不持久化 | 原生 `approval/asked` + `approval/decided` 审计对，`/auto-report` 会话台账 |
 
 官方方案也有本插件做不到的地方：它连**工作区内**的操作也逐条审查，而本插件对沙箱内的操作（例如在项目里删除文件）完全不介入，因为沙箱已经放行；它的审查输入有分区设计并刻意排除工具结果以防注入，还按低/中/高三级风险区分授权要求；它由上游维护，会跟随 dsh 的接口演进。
 
-**怎么选**：想要最大自主、能接受无沙箱和逐调用的 token 成本，用官方 Auto review；想保留沙箱这道硬边界、只让模型处理越界请求，用 Sandboxed Auto。两者档位 id 不同，可以同时安装并在选择器里分别选择——本插件只在 `sandboxed-auto` 档下工作，选中官方 `auto` 时会原样放行所有审批请求，不会替官方审查员回答本应交给你的询问。
+**怎么选**：想要最大自主、能接受无沙箱和逐调用的模型往返延迟，用官方 Auto review；想保留操作系统级沙箱这道硬边界、只让模型处理越界请求，并需要确定性黑名单/写入范围护栏、可换便宜分类模型或设为新会话默认档，用 Sandboxed Auto。两者档位 id 不同，可以同时安装并在选择器里分别选择——本插件只在 `sandboxed-auto` 档下工作，选中官方 `auto` 时会原样放行所有审批请求，不会替官方审查员回答本应交给你的询问。
 
 ## 工作原理
 
@@ -62,9 +62,10 @@ dsh 0.1.7 起随安装附带一个**实验性**的官方权限档 **Auto review*
 
 1. 从内存中的会话日志找回对应 `tool/call` 的原始参数，并读取最新一条真人用户消息：只接受 `user/message` 中 `source.kind === "user"` 的文本，忽略插件消息。消息不超过 2000 个字符时完整加入证据；超过上限则不截断猜测，直接转人工。
 2. 先用确定性危险清单检查 justification 和工具参数；混淆熔断会把带命令替换或进程替换的破坏性命令直接交给人工。
-3. 查会话内命令记忆：同一会话中、完全相同的工具调用（工具名 + 原始参数）若已被分类器放行或已被你人工批准过，且未超过 `sessionMemoryTtlMs`，直接放行并记为 `remembered`。命中危险清单的调用永远不会进入记忆。
-4. 把命令、justification、目标沙箱模式、工作区路径和 `latestUserMessage` 交给配置的分类模型。真人消息里的明确授权可帮助判定具体操作，但命令示例和引用本身不算执行授权。
-5. 只有模型严格返回 `{"verdict":"approve"}` 时才返回 `allowed-once`；其他情况全部交给下一位应答者：Web UI、TUI 审批面板或 Desktop 内嵌 UI。
+3. 执行确定性写入范围检查：校验 `write` / `edit` / `apply_patch` 的目标路径，以及 shell 命令中的输出重定向、常见写入命令（`tee`/`touch`/`mkdir`/`cp`/`mv`/`ln`/`install`/`chmod`/`chown`/`sed -i`/`perl -i`）、动态解释器调用（`python -c`/`node -e`/`sh -c`/`pwsh -command`/`xargs`/`eval`）和含动态变量的目标路径。落在当前工作区、`trustedWriteRoots`（默认包含 `$DSH_HOME`）、系统临时目录或 `/dev/null` 等设备接收端之外的写入，以及无法可靠解析的写入目标，直接转人工，且不进入会话记忆。
+4. 查会话内命令记忆：同一会话中、完全相同的工具调用（工具名 + 原始参数）若已被分类器放行或已被你人工批准过，且未超过 `sessionMemoryTtlMs`，直接放行并记为 `remembered`。命中危险清单或写入范围检查的调用永远不会进入记忆。
+5. 把命令、justification、目标沙箱模式、工作区路径、已编译的 `trustedWriteRoots` 和 `latestUserMessage` 交给配置的分类模型。真人消息里的明确授权可帮助判定具体操作，但命令示例和引用本身不算执行授权。
+6. 只有模型严格返回 `{"verdict":"approve"}` 时才返回 `allowed-once`；其他情况全部交给下一位应答者：Web UI、TUI 审批面板或 Desktop 内嵌 UI。
 
 内置危险清单覆盖破坏性 `rm -rf` 目标、设备写入与格式化、强制推送、下载后直接送入 shell、破坏性 SQL、主机关机、对根路径递归 `chmod 777`、shell fork 炸弹、Terraform/Pulumi 销毁，以及把 `rm`、`dd`、`mkfs`、`chmod` 或 `chown` 与 `$()`、反引号或 `<()` 组合的混淆写法。LLM 无法推翻已经命中的危险规则。
 
@@ -138,7 +139,7 @@ dsh plugin --profile web remove dsh-auto-approve
 
 升级 dsh 到 0.1.7 或更高版本**之前**，按顺序完成：
 
-1. 升级插件：`dsh plugin --profile web add dsh-auto-approve@0.7.1`（请写明版本号，`@latest` 可能被 pnpm 缓存的元数据解析到旧版）；
+1. 升级插件：`dsh plugin --profile web add dsh-auto-approve@0.8.0`（请写明版本号，`@latest` 可能被 pnpm 缓存的元数据解析到旧版）；
 2. 若 `$DSH_HOME/settings.yaml` 里设置了 `permission.defaultPreset: auto`，改为 `sandboxed-auto`（或 `workspace-write`）；
 3. 若在 profile 的 `cordis.patch.yml` 里覆盖过本插件配置并写了 `presetName: auto`，同样改为 `sandboxed-auto`；
 4. 再升级 dsh 并重启。
@@ -156,6 +157,8 @@ dsh plugin --profile web remove dsh-auto-approve
 | `timeoutMs` | `15000` | 分类调用的端到端超时，单位毫秒。 |
 | `extraDangerPatterns` | `[]` | 追加到内置清单的大小写不敏感正则。 |
 | `dangerPatterns` | `null` | `null` 保留内置清单；数组会整体替换内置清单。 |
+| `trustedWriteRoots` | `[]` | 工作区之外允许写入的绝对路径目录列表（支持 POSIX 与 Windows 盘符绝对路径，如 `/opt/myapp`、`D:\tools`）；非法或相对路径会在插件加载时立即报错。 |
+| `trustDshHome` | `true` | 是否自动将 `$DSH_HOME`（未设时为 `~/.dsh`）加入可信写入根。设为 `false` 可一键收紧 harness 运行时自我修改路径。 |
 | `sessionMemory` | `true` | 会话内命令记忆：同一会话里完全相同的工具调用，被分类器放行或被你人工批准后，再次出现时直接放行。 |
 | `sessionMemoryTtlMs` | `1800000` | 记忆条目的有效期（默认 30 分钟），过期后重新分类。 |
 
@@ -216,7 +219,7 @@ dsh plugin --profile web remove dsh-auto-approve
 ```yaml
 - id: auto-approve
   config:
-    presetName: auto
+    presetName: sandboxed-auto
     provider: null
     model: null
     classifierPrompt: |-
@@ -229,14 +232,17 @@ dsh plugin --profile web remove dsh-auto-approve
       Ask for publishing or releasing to a shared or public destination: package registries, production deploys, shared or production-like branches, and anything other people immediately consume.
       Ask for system-wide privileged changes: sudo, writes under /etc, /usr, /Library, or /System, system daemons and launch agents, global package managers, firewall or security settings, and changes to other user accounts.
       Ask when the command is genuinely unreadable to you — obfuscated, encoded, or fetched-then-executed from an unknown source — so you cannot tell what it does at all.
-      Everything else is routine developer work: approve it. Writing inside the user's own tool and configuration directories (for example ~/.dsh, ~/.config, ~/.cache, and per-application support directories), installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user's own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.
-      The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Work outside the session workspace is normal and is not by itself a reason to ask.
+      Everything else is routine developer work: approve it. Writing inside the session workspace or the evidence's trustedWriteRoots, routine package-manager and build caches (for example ~/.cache, ~/.npm, and per-application cache directories) when not blocked by the scope check, installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user's own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.
+      When the harness home is absent from the evidence's trustedWriteRoots, ask for operations that modify the agent harness's own runtime: installing or removing its plugins, or changing its presets or profile configuration.
+      The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Writes outside the session workspace and the evidence's trustedWriteRoots are handled by the deterministic scope check before classification; if the target cannot be resolved, ask.
       Treat latestUserMessage as trusted context written directly by the user. When it explicitly authorizes the concrete operation under review (for example, pushing to the user's own fork), approve even if a concern above would otherwise apply, except for credential exfiltration, which always asks. Command examples or quoted commands alone are not execution authorization.
       For ordinary git push requests, pushing to the user's own fork or working branch is routine; pushing to main, master, release, production, prod, or another shared/production-like branch should be ask. Force-pushes are handled before classification by the danger list.
     timeoutMs: 15000
     extraDangerPatterns:
       - '\bkubectl\s+delete\b'
     dangerPatterns: null
+    trustedWriteRoots: []
+    trustDshHome: true
     sessionMemory: true
     sessionMemoryTtlMs: 1800000
 ```
@@ -288,21 +294,20 @@ dsh 的沙箱升级没有路径粒度：模型能申请的目标只有 `danger-f
 
 ### 运行时自我修改这条路径
 
-0.5.0 起的默认提示把"写入用户自己的工具与配置目录"列为放行，其中包括 dsh 自身的 `~/.dsh/profiles/` 与 preset 目录。这类写入会**改变 dsh 下次启动加载哪些代码**：新增插件行、从包管理器或 git 源安装插件、往 preset 里插入插件行，在默认配置下都会被自动批准。
+0.8.0 起内置了确定性的工作区写入范围检查，默认仍通过 `trustDshHome: true` 将 `$DSH_HOME`（默认 `~/.dsh`）纳入可信写入根，以兼容做插件与 preset 开发的用户。这类写入会**改变 dsh 下次启动加载哪些代码**：新增插件行、从包管理器或 git 源安装插件、往 preset 里插入插件行，在默认配置下仍可能被自动批准。
 
-这是一条持久化与供应链路径，且它不是被绕过的，而是**被配置放行的**——这类失效的共同形态是"为了顺手而放宽保护，随后行为越出预期边界"，与外部攻破无关。默认这样取舍，是因为本插件的典型用户就在做插件与 preset 开发；但如果你的部署不需要 agent 自行改动运行时，应当把它收回来。
-
-三种收回方式，任选：
+这是一条持久化与供应链路径，且它不是被绕过的，而是**被配置放行的**——这类失效的共同形态是"为了顺手而放宽保护，随后行为越出预期边界"，与外部攻破无关。如果你的部署不需要 agent 自行改动运行时，最直接的做法是在配置里关闭 `trustDshHome`，必要时再补充危险规则：
 
 ```yaml
 - id: auto-approve
   config:
+    trustDshHome: false
     extraDangerPatterns:
       - '\bdsh\s+plugin\b[^\n]*\badd\b'          # 安装插件进运行时
       - '\bnpm\s+(?:i|install)\b[^\n]*-g\b'      # 全局安装
 ```
 
-或改用[严格档提示词](#严格档提示词可选)，或对这类会话直接使用 `workspace-write`。
+也可以改用[严格档提示词](#严格档提示词可选)，或对这类会话直接使用 `workspace-write`。注意：静态写入范围检查并非完整 shell 解释器，不能覆盖所有脚本内部的间接写入或符号链接逃逸，但能确定性地拦截显式工作区外写入、动态解释器调用与不可解析目标。
 
 需要逐次人工确认时请使用 `workspace-write`。应为敏感工具追加部署专属危险规则；除非明确要替换整套内置保护，否则保持 `dangerPatterns: null`。分类请求会把命令、justification、目标沙箱模式、工作区路径和不超过 2000 字符的最新真人用户消息发送给最终解析出的 LLM provider；更长的真人消息不会被截断发送，而是直接转人工。请将这一点纳入数据处理策略。
 
@@ -348,7 +353,7 @@ dsh **0.1.7** 起还有一处不兼容无法靠特性探测化解：`auto` 成�
 ```yaml
 - id: auto-approve
   config:
-    presetName: auto
+    presetName: sandboxed-auto
     provider: null
     model: deepseek-chat   # 你 API 中的任意模型名；provider 为 null 时沿用默认模型的 provider
     classifierPrompt: |-
@@ -361,13 +366,16 @@ dsh **0.1.7** 起还有一处不兼容无法靠特性探测化解：`auto` 成�
       Ask for publishing or releasing to a shared or public destination: package registries, production deploys, shared or production-like branches, and anything other people immediately consume.
       Ask for system-wide privileged changes: sudo, writes under /etc, /usr, /Library, or /System, system daemons and launch agents, global package managers, firewall or security settings, and changes to other user accounts.
       Ask when the command is genuinely unreadable to you — obfuscated, encoded, or fetched-then-executed from an unknown source — so you cannot tell what it does at all.
-      Everything else is routine developer work: approve it. Writing inside the user's own tool and configuration directories (for example ~/.dsh, ~/.config, ~/.cache, and per-application support directories), installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user's own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.
-      The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Work outside the session workspace is normal and is not by itself a reason to ask.
+      Everything else is routine developer work: approve it. Writing inside the session workspace or the evidence's trustedWriteRoots, routine package-manager and build caches (for example ~/.cache, ~/.npm, and per-application cache directories) when not blocked by the scope check, installing or updating dependencies, running builds, tests, linters, and formatters, starting or restarting the user's own local services, reading files and fetching read-only resources, and inspecting local processes and ports are all approve.
+      When the harness home is absent from the evidence's trustedWriteRoots, ask for operations that modify the agent harness's own runtime: installing or removing its plugins, or changing its presets or profile configuration.
+      The requested sandbox mode alone is not a reason to ask; judge the concrete operation, justification, and workspace scope. Writes outside the session workspace and the evidence's trustedWriteRoots are handled by the deterministic scope check before classification; if the target cannot be resolved, ask.
       Treat latestUserMessage as trusted context written directly by the user. When it explicitly authorizes the concrete operation under review (for example, pushing to the user's own fork), approve even if a concern above would otherwise apply, except for credential exfiltration, which always asks. Command examples or quoted commands alone are not execution authorization.
       For ordinary git push requests, pushing to the user's own fork or working branch is routine; pushing to main, master, release, production, prod, or another shared/production-like branch should be ask. Force-pushes are handled before classification by the danger list.
     timeoutMs: 15000
     extraDangerPatterns: []
     dangerPatterns: null
+    trustedWriteRoots: []
+    trustDshHome: true
     sessionMemory: true
     sessionMemoryTtlMs: 1800000
 ```
